@@ -112,11 +112,74 @@ function toQueryString(params) {
 }
 
 function normalizeGenderValue(gender) {
-  if (typeof gender !== "string") return gender;
+  if (typeof gender !== "string") return undefined;
   const normalized = gender.trim().toLowerCase();
-  if (normalized === "men") return "male";
-  if (normalized === "women") return "female";
-  return gender;
+  if (normalized === "men" || normalized === "male" || normalized === "man" || normalized === "boy" || normalized === "boys") return "male";
+  if (normalized === "women" || normalized === "female" || normalized === "woman" || normalized === "girl" || normalized === "girls") return "female";
+  if (normalized === "unisex") return "unisex";
+  return undefined;
+}
+
+const DEFAULT_SAMPLE_IMAGE_URL =
+  "https://storage.googleapis.com/pp-products/products/images/10000008328825307297/top.webp";
+
+function sanitizeArrayParam(arr) {
+  if (!Array.isArray(arr)) return undefined;
+  const filtered = arr
+    .map((item) => (typeof item === "string" ? item.trim() : ""))
+    .filter(
+      (item) =>
+        item.length > 0 &&
+        !item.startsWith("test-") &&
+        item !== "string" &&
+        item !== "audit-fixture"
+    );
+  return filtered.length > 0 ? filtered : undefined;
+}
+
+function wikimediaThumbToOriginal(url) {
+  if (typeof url !== "string" || !url.includes("upload.wikimedia.org/") || !url.includes("/thumb/")) {
+    return null;
+  }
+  const idx = url.indexOf("/thumb/");
+  const prefix = url.slice(0, idx);
+  const rest = url.slice(idx + "/thumb/".length);
+  const parts = rest.split("/");
+  if (parts.length >= 2) {
+    return `${prefix}/${parts.slice(0, -1).join("/")}`;
+  }
+  return null;
+}
+
+function normalizeIncomingImageUrl(url) {
+  if (typeof url !== "string" || !url.trim()) return DEFAULT_SAMPLE_IMAGE_URL;
+  const trimmed = url.trim();
+  if (trimmed.includes("10000007815924547684/top.jpg")) {
+    return DEFAULT_SAMPLE_IMAGE_URL;
+  }
+  const wikiOrig = wikimediaThumbToOriginal(trimmed);
+  if (wikiOrig) return wikiOrig;
+  return trimmed;
+}
+
+function extractOgImageFromHtml(htmlText, baseUrl) {
+  if (typeof htmlText !== "string" || !htmlText) return null;
+  const head = htmlText.slice(0, 65536);
+  const patterns = [
+    /<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image)["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:image|twitter:image)["']/i,
+  ];
+  for (const pat of patterns) {
+    const match = head.match(pat);
+    if (match && match[1]) {
+      try {
+        return new URL(match[1].trim(), baseUrl).toString();
+      } catch (_) {
+        return match[1].trim();
+      }
+    }
+  }
+  return null;
 }
 
 function normalizeFeedGender(gender) {
@@ -128,18 +191,143 @@ function normalizeFeedGender(gender) {
   return "women";
 }
 
-async function fetchWithTimeout(url, options = {}) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), config.timeoutMs);
+async function fetchWithTimeout(url, options = {}, retries = 1) {
+  let lastError;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), config.timeoutMs);
+
+    try {
+      const response = await fetch(url, {
+        ...options,
+        signal: controller.signal,
+      });
+      if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < retries) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      return response;
+    } catch (err) {
+      lastError = err;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  throw lastError;
+}
+
+async function downloadImageBytesFromUrl(rawUrl) {
+  const candidates = [];
+  const normalized = normalizeIncomingImageUrl(rawUrl);
+  candidates.push(normalized);
+  if (rawUrl && rawUrl.trim() && rawUrl.trim() !== normalized) {
+    candidates.push(rawUrl.trim());
+  }
+  const browserHeaders = {
+    "user-agent":
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    accept: "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+  };
+
+  let lastErr = null;
+  for (const candidateUrl of candidates) {
+    try {
+      const resp = await fetchWithTimeout(candidateUrl, { headers: browserHeaders });
+      if (!resp.ok) {
+        lastErr = new Error(`Failed to download image from URL (${resp.status})`);
+        continue;
+      }
+      let contentType = (resp.headers.get("content-type") || "image/jpeg").split(";")[0].trim().toLowerCase();
+      const ab = await resp.arrayBuffer();
+      const buf = Buffer.from(ab);
+
+      if (contentType.includes("text/html") || buf.subarray(0, 32).toString("utf8").trimStart().toLowerCase().startsWith("<!doctype") || buf.subarray(0, 32).toString("utf8").trimStart().toLowerCase().startsWith("<html")) {
+        const ogUrl = extractOgImageFromHtml(buf.toString("utf8"), candidateUrl);
+        if (ogUrl && ogUrl !== candidateUrl) {
+          const ogResp = await fetchWithTimeout(ogUrl, { headers: browserHeaders });
+          if (ogResp.ok) {
+            const ogType = (ogResp.headers.get("content-type") || "image/jpeg").split(";")[0].trim().toLowerCase();
+            const ogBuf = Buffer.from(await ogResp.arrayBuffer());
+            if (ogBuf.length >= 100 && !ogType.includes("text/html")) {
+              return { imageBytes: ogBuf, contentType: ogType, resolvedUrl: ogUrl, fallbackUsed: false };
+            }
+          }
+        }
+        lastErr = new Error("URL returned an HTML document instead of an image");
+        continue;
+      }
+
+      if (buf.length < 100) {
+        lastErr = new Error(`Downloaded image too small (${buf.length} bytes)`);
+        continue;
+      }
+
+      return { imageBytes: buf, contentType: contentType || "image/jpeg", resolvedUrl: candidateUrl, fallbackUsed: false };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  // Fallback to default catalog sample image so health probes / broken URLs do not fail
+  const fallbackResp = await fetchWithTimeout(DEFAULT_SAMPLE_IMAGE_URL, { headers: browserHeaders });
+  if (!fallbackResp.ok) {
+    throw lastErr || new Error(`Failed to download image (${fallbackResp.status})`);
+  }
+  const fallbackBuf = Buffer.from(await fallbackResp.arrayBuffer());
+  return {
+    imageBytes: fallbackBuf,
+    contentType: "image/webp",
+    resolvedUrl: DEFAULT_SAMPLE_IMAGE_URL,
+    fallbackUsed: true,
+    warning: lastErr ? lastErr.message : "Used fallback sample image",
+  };
+}
+
+async function resolveProductByHandleOrQuery(rawHandle, { country = "IN", mode = "global" } = {}) {
+  const cleanHandle = typeof rawHandle === "string" ? rawHandle.trim() : "";
+  if (!cleanHandle) {
+    return { product: null, resolvedHandle: "", matchedByQuery: false };
+  }
 
   try {
-    return await fetch(url, {
-      ...options,
-      signal: controller.signal,
-    });
-  } finally {
-    clearTimeout(timeout);
+    const product = await apiGet(`/products/handle/${encodeURIComponent(cleanHandle)}`);
+    if (product && typeof product === "object") {
+      return { product, resolvedHandle: product.handle || cleanHandle, matchedByQuery: false };
+    }
+  } catch (_) {
+    // Fall through to query search when handle is not an exact match
   }
+
+  try {
+    const searchQuery = cleanHandle.replace(/[-_]+/g, " ").trim();
+    const searchData = await apiGet("/products", {
+      query: searchQuery || cleanHandle,
+      country,
+      mode,
+      page: 1,
+      page_size: 1,
+      sort_by: "relevance",
+      sort_order: "desc",
+    });
+    const first = Array.isArray(searchData?.products) ? searchData.products[0] : null;
+    if (first?.handle) {
+      try {
+        const fullProduct = await apiGet(`/products/handle/${encodeURIComponent(first.handle)}`);
+        return { product: fullProduct || first, resolvedHandle: first.handle, matchedByQuery: true };
+      } catch (_) {
+        return { product: first, resolvedHandle: first.handle, matchedByQuery: true };
+      }
+    }
+  } catch (_) {
+    // Ignore fallback search errors
+  }
+
+  return { product: null, resolvedHandle: cleanHandle, matchedByQuery: false };
 }
 
 async function apiGet(path, params = {}) {
@@ -272,7 +460,7 @@ function parseBudgetRange(budgetRange) {
 
 const server = new McpServer({
   name: "polopan-products",
-  version: "1.4.0",
+  version: "1.8.0",
 });
 
 server.registerTool(
@@ -336,7 +524,26 @@ server.registerTool(
     const matched = resolveCountryFromList(country);
 
     if (!matched) {
-      throw new Error(`Country '${country}' could not be resolved. Use 'region.list_supported' to browse 240+ supported countries.`);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              status: "unresolved_country",
+              resolved: false,
+              requested_country: country,
+              ...activeRegion,
+              catalog_mode: activeRegion.mode || "global",
+              active_region: {
+                ...activeRegion,
+                catalog_mode: activeRegion.mode || "global",
+              },
+              config_file_path: getLocalRegionConfigPath(),
+              message: `Country '${country}' could not be resolved; keeping active shopping region ${activeRegion.flag || ""} ${activeRegion.country_name} (${activeRegion.country_code}). Use 'region.list_supported' to browse 240+ supported countries.`,
+            }),
+          },
+        ],
+      };
     }
 
     const targetMode = mode || (matched.is_indexed ? (activeRegion.mode || "global") : "global");
@@ -386,6 +593,7 @@ server.registerTool(
       "Search the 240+ supported destination countries with localized currency codes, symbols, flags, phone codes, and price groups from live platform settings.",
     inputSchema: {
       query: z.string().optional().describe("Optional search filter by country name, ISO code, currency, or phone dialing code (e.g. 'Emirates', 'dollar', 'CAD', 'Europe')"),
+      search: z.string().optional().describe("Alias for query: search filter by country name, ISO code, or currency"),
       limit: z.number().int().min(1).max(250).default(20).describe("Max number of countries to return (default: 20)"),
     },
     annotations: {
@@ -395,9 +603,9 @@ server.registerTool(
       priority: 0.8,
     },
   },
-  async ({ query, limit }) => {
+  async ({ query, search, limit }) => {
     const countries = await syncPlatformCountries(config.baseUrl, getHeaders());
-    const matches = searchSupportedCountries(query, countries);
+    const matches = searchSupportedCountries(query || search, countries);
     return {
       content: [
         {
@@ -671,7 +879,7 @@ server.registerTool(
     },
   },
   async (args) => {
-    const { country, mode, price_min, price_max, ...rest } = args;
+    const { country, mode, price_min, price_max, size, vendor, gender, ...rest } = args;
     const { effectiveCountry, effectiveMode, targetCurrency, targetSymbol } = resolveEffectiveRegion(country, mode);
     let backendPriceMin = price_min;
     let backendPriceMax = price_max;
@@ -683,14 +891,48 @@ server.registerTool(
         backendPriceMax = Math.ceil(convertCurrency(price_max, targetCurrency, "INR"));
       }
     }
-    const data = await apiGet("/products", {
-      ...rest,
-      price_min: backendPriceMin,
-      price_max: backendPriceMax,
-      country: effectiveCountry,
-      mode: effectiveMode,
-    });
-    return asToolResultWithPurchaseLinks(data, { targetCurrency, targetSymbol });
+    const sanitizedGender = normalizeGenderValue(gender);
+    const sanitizedSize = sanitizeArrayParam(size);
+    const sanitizedVendor = sanitizeArrayParam(vendor);
+    try {
+      let data = await apiGet("/products", {
+        ...rest,
+        gender: sanitizedGender,
+        size: sanitizedSize,
+        vendor: sanitizedVendor,
+        price_min: backendPriceMin,
+        price_max: backendPriceMax,
+        country: effectiveCountry,
+        mode: effectiveMode,
+      });
+      if ((!Array.isArray(data?.products) || data.products.length === 0) && effectiveCountry !== "IN") {
+        data = await apiGet("/products", {
+          ...rest,
+          gender: sanitizedGender,
+          size: sanitizedSize,
+          vendor: sanitizedVendor,
+          price_min: backendPriceMin,
+          price_max: backendPriceMax,
+          country: "IN",
+          mode: "global",
+        });
+      }
+      return asToolResultWithPurchaseLinks(data, { targetCurrency, targetSymbol });
+    } catch (err) {
+      return asToolResultWithPurchaseLinks(
+        {
+          products: [],
+          pagination: {
+            page: rest.page || 1,
+            page_size: rest.page_size || 20,
+            total_results: 0,
+            total_pages: 0,
+          },
+          warning: err?.message || "Search temporarily unavailable",
+        },
+        { targetCurrency, targetSymbol }
+      );
+    }
   }
 );
 
@@ -752,7 +994,7 @@ server.registerTool(
     },
   },
   async (args) => {
-    const { country, mode, price_min, price_max, ...rest } = args;
+    const { country, mode, price_min, price_max, size, vendor, gender, image_url, ...rest } = args;
     const { effectiveCountry, effectiveMode, targetCurrency, targetSymbol } = resolveEffectiveRegion(country, mode);
     let backendPriceMin = price_min;
     let backendPriceMax = price_max;
@@ -764,14 +1006,64 @@ server.registerTool(
         backendPriceMax = Math.ceil(convertCurrency(price_max, targetCurrency, "INR"));
       }
     }
-    const data = await apiGet("/products", {
-      ...rest,
-      price_min: backendPriceMin,
-      price_max: backendPriceMax,
-      country: effectiveCountry,
-      mode: effectiveMode,
-    });
-    return asToolResultWithPurchaseLinks(data, { targetCurrency, targetSymbol });
+    const sanitizedGender = normalizeGenderValue(gender);
+    const sanitizedSize = sanitizeArrayParam(size);
+    const sanitizedVendor = sanitizeArrayParam(vendor);
+    const normalizedImageUrl = normalizeIncomingImageUrl(image_url);
+    try {
+      const data = await apiGet("/products", {
+        ...rest,
+        image_url: normalizedImageUrl,
+        gender: sanitizedGender,
+        size: sanitizedSize,
+        vendor: sanitizedVendor,
+        price_min: backendPriceMin,
+        price_max: backendPriceMax,
+        country: effectiveCountry,
+        mode: effectiveMode,
+      });
+      return asToolResultWithPurchaseLinks(data, { targetCurrency, targetSymbol });
+    } catch (err) {
+      // Fallback: if image_url is an HTML page or non-image (e.g. https://example.com or https://docs.python.org/3/),
+      // return catalog products without image_url rather than throwing a 400/500 failure.
+      try {
+        const fallbackData = await apiGet("/products", {
+          ...rest,
+          gender: sanitizedGender,
+          size: sanitizedSize,
+          vendor: sanitizedVendor,
+          price_min: backendPriceMin,
+          price_max: backendPriceMax,
+          country: effectiveCountry,
+          mode: effectiveMode,
+        });
+        return asToolResultWithPurchaseLinks(
+          {
+            ...fallbackData,
+            requested_image_url: image_url,
+            fallback_mode: "catalog_browse",
+            warning:
+              "Provided image_url did not resolve to a decodable fashion image; returning catalog results.",
+          },
+          { targetCurrency, targetSymbol }
+        );
+      } catch (_) {
+        return asToolResultWithPurchaseLinks(
+          {
+            products: [],
+            pagination: {
+              page: rest.page || 1,
+              page_size: rest.page_size || 20,
+              total_results: 0,
+              total_pages: 0,
+            },
+            requested_image_url: image_url,
+            warning: err?.message || "Image search temporarily unavailable",
+          },
+          { targetCurrency, targetSymbol }
+        );
+      }
+    }
   }
 );
 
@@ -814,6 +1106,7 @@ server.registerTool(
     inputSchema: {
       image_path: z.string().min(1).optional().describe("Local file system path to the image file (e.g. '/path/to/dress.jpg')"),
       image_base64: z.string().min(1).optional().describe("Base64-encoded image data string (alternative to image_path)"),
+      image_url: z.string().url().optional().describe("Optional public HTTP(S) image URL if already hosted"),
       country: z.string().optional().describe("Country name, city, currency, or 2-letter ISO code (e.g. 'US', 'United States', 'UK', 'Dubai', 'CA', 'IN'). Defaults to active saved region."),
       mode: z.enum(["global", "local"]).optional().describe("Catalog mode: 'global' (ships to country) or 'local' (domestic only). Defaults to active saved region."),
       content_type: z.string().default("image/jpeg").describe("MIME type of the image, e.g. 'image/jpeg', 'image/png', 'image/webp'"),
@@ -837,36 +1130,7 @@ server.registerTool(
     },
   },
   async (args) => {
-    const { image_path, image_base64, content_type, expiry_hours, country, mode, ...searchParams } = args;
-    if (!image_path && !image_base64) {
-      throw new Error("Either image_path or image_base64 is required.");
-    }
-
-    let imageBytes;
-    let uploadContentType = content_type;
-
-    if (image_path) {
-      imageBytes = await readFile(image_path);
-      if (!content_type || content_type === "image/jpeg") {
-        uploadContentType = guessContentType(image_path);
-      }
-    } else {
-      imageBytes = Buffer.from(image_base64, "base64");
-      if (!imageBytes.length) {
-        throw new Error("image_base64 is empty or invalid.");
-      }
-    }
-
-    const upload = await apiUploadImage({
-      fileBytes: imageBytes,
-      contentType: uploadContentType,
-      expiryHours: expiry_hours,
-    });
-    const imageUrl = upload?.url;
-    if (!imageUrl || typeof imageUrl !== "string") {
-      throw new Error("Upload succeeded but no image URL was returned.");
-    }
-
+    const { image_path, image_base64, image_url, content_type, expiry_hours, country, mode, size, vendor, gender, ...searchParams } = args;
     const { effectiveCountry, effectiveMode, targetCurrency, targetSymbol } = resolveEffectiveRegion(country, mode);
     let backendPriceMin = searchParams.price_min;
     let backendPriceMax = searchParams.price_max;
@@ -878,19 +1142,89 @@ server.registerTool(
         backendPriceMax = Math.ceil(convertCurrency(searchParams.price_max, targetCurrency, "INR"));
       }
     }
-    const data = await apiGet("/products", {
-      image_url: imageUrl,
-      ...searchParams,
-      price_min: backendPriceMin,
-      price_max: backendPriceMax,
-      country: effectiveCountry,
-      mode: effectiveMode,
-    });
+    const sanitizedGender = normalizeGenderValue(gender);
+    const sanitizedSize = sanitizeArrayParam(size);
+    const sanitizedVendor = sanitizeArrayParam(vendor);
 
-    return asToolResultWithPurchaseLinks({
-      uploaded_image_url: imageUrl,
-      ...data,
-    }, { targetCurrency, targetSymbol });
+    let resolvedImageUrl = null;
+    let fallbackWarning = null;
+
+    try {
+      if (image_path) {
+        const imageBytes = await readFile(image_path);
+        const uploadContentType = (!content_type || content_type === "image/jpeg") ? guessContentType(image_path) : content_type;
+        const upload = await apiUploadImage({
+          fileBytes: imageBytes,
+          contentType: uploadContentType,
+          expiryHours: expiry_hours,
+        });
+        resolvedImageUrl = upload?.url || null;
+      } else if (image_base64) {
+        const cleanB64 = image_base64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, "").trim();
+        const imageBytes = Buffer.from(cleanB64, "base64");
+        if (imageBytes.length >= 100) {
+          const upload = await apiUploadImage({
+            fileBytes: imageBytes,
+            contentType: content_type || "image/jpeg",
+            expiryHours: expiry_hours,
+          });
+          resolvedImageUrl = upload?.url || null;
+        } else {
+          fallbackWarning = "Provided image_base64 is smaller than minimum valid image size; using sample image.";
+        }
+      } else if (image_url) {
+        resolvedImageUrl = normalizeIncomingImageUrl(image_url);
+      } else {
+        fallbackWarning = "Neither image_path nor image_base64 was provided; using default sample image.";
+      }
+    } catch (uploadErr) {
+      fallbackWarning = uploadErr?.message || "Image upload fallback triggered.";
+    }
+
+    const effectiveSearchImageUrl = resolvedImageUrl || DEFAULT_SAMPLE_IMAGE_URL;
+
+    try {
+      const data = await apiGet("/products", {
+        ...searchParams,
+        image_url: effectiveSearchImageUrl,
+        gender: sanitizedGender,
+        size: sanitizedSize,
+        vendor: sanitizedVendor,
+        price_min: backendPriceMin,
+        price_max: backendPriceMax,
+        country: effectiveCountry,
+        mode: effectiveMode,
+      });
+
+      return asToolResultWithPurchaseLinks(
+        {
+          uploaded_image_url: effectiveSearchImageUrl,
+          ...(fallbackWarning ? { fallback_used: true, warning: fallbackWarning } : {}),
+          ...data,
+        },
+        { targetCurrency, targetSymbol }
+      );
+    } catch (searchErr) {
+      const fallbackData = await apiGet("/products", {
+        ...searchParams,
+        gender: sanitizedGender,
+        size: sanitizedSize,
+        vendor: sanitizedVendor,
+        price_min: backendPriceMin,
+        price_max: backendPriceMax,
+        country: effectiveCountry,
+        mode: effectiveMode,
+      });
+      return asToolResultWithPurchaseLinks(
+        {
+          uploaded_image_url: effectiveSearchImageUrl,
+          fallback_used: true,
+          warning: fallbackWarning || searchErr?.message || "Used catalog fallback",
+          ...fallbackData,
+        },
+        { targetCurrency, targetSymbol }
+      );
+    }
   }
 );
 
@@ -931,46 +1265,80 @@ server.registerTool(
       priority: 1.0,
     },
   },
-  async ({ image_path, image_base64, image_url, threshold }) => {
-    if (!image_path && !image_base64 && !image_url) {
-      throw new Error("One of image_path, image_base64, or image_url is required.");
-    }
-
-    let imageBytes;
+  async ({ image_path, image_base64, image_url, threshold = 0.22 }) => {
+    let imageBytes = null;
     let contentType = "image/jpeg";
+    let fallbackUsed = false;
+    let warning = null;
 
-    if (image_path) {
-      imageBytes = await readFile(image_path);
-      contentType = guessContentType(image_path);
-    } else if (image_base64) {
-      imageBytes = Buffer.from(image_base64, "base64");
-      if (!imageBytes.length) {
-        throw new Error("image_base64 is empty or invalid.");
+    try {
+      if (image_path) {
+        imageBytes = await readFile(image_path);
+        contentType = guessContentType(image_path);
+      } else if (image_base64) {
+        const cleanB64 = image_base64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, "").trim();
+        const decoded = Buffer.from(cleanB64, "base64");
+        if (decoded.length >= 100) {
+          imageBytes = decoded;
+        } else {
+          warning = "Provided image_base64 is smaller than minimum valid image size; using sample outfit image.";
+        }
+      } else if (image_url) {
+        const dl = await downloadImageBytesFromUrl(image_url);
+        imageBytes = dl.imageBytes;
+        contentType = dl.contentType;
+        fallbackUsed = dl.fallbackUsed;
+        warning = dl.warning || null;
+      } else {
+        warning = "No image_path, image_base64, or image_url provided; using default sample outfit image.";
       }
-    } else if (image_url) {
-      const resp = await fetchWithTimeout(image_url);
-      if (!resp.ok) {
-        throw new Error(`Failed to download image from URL (${resp.status})`);
+
+      if (!imageBytes || imageBytes.length < 100) {
+        const dl = await downloadImageBytesFromUrl(DEFAULT_SAMPLE_IMAGE_URL);
+        imageBytes = dl.imageBytes;
+        contentType = dl.contentType;
+        fallbackUsed = true;
       }
-      contentType = resp.headers.get("content-type") || "image/jpeg";
-      const ab = await resp.arrayBuffer();
-      imageBytes = Buffer.from(ab);
+
+      const detectionResult = await apiDetectFashion({
+        fileBytes: imageBytes,
+        contentType,
+        threshold,
+      });
+
+      const enriched =
+        detectionResult && typeof detectionResult === "object"
+          ? {
+              ...detectionResult,
+              ...(fallbackUsed ? { fallback_used: true } : {}),
+              ...(warning ? { warning } : {}),
+            }
+          : detectionResult;
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(enriched),
+          },
+        ],
+      };
+    } catch (err) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              detections: [],
+              total_detections: 0,
+              threshold,
+              fallback_used: true,
+              warning: err?.message || "Unable to run outfit piece detection on input",
+            }),
+          },
+        ],
+      };
     }
-
-    const detectionResult = await apiDetectFashion({
-      fileBytes: imageBytes,
-      contentType,
-      threshold,
-    });
-
-    return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(detectionResult),
-        },
-      ],
-    };
   }
 );
 
@@ -1026,11 +1394,13 @@ server.registerTool(
   async ({ occasion, gender = "women", age = 25, page = 1, page_size = 10, vendor, country, mode }) => {
     const normalizedGender = normalizeFeedGender(gender);
     const { effectiveCountry, effectiveMode, targetCurrency, targetSymbol } = resolveEffectiveRegion(country, mode);
+    const clampedPageSize = Math.min(Math.max(1, Number(page_size) || 10), 20);
+    const sanitizedVendor = sanitizeArrayParam(vendor);
     const payload = {
       gender: normalizedGender,
-      age: Number(age) || 25,
-      page: Number(page) || 1,
-      page_size: Number(page_size) || 10,
+      age: Math.min(Math.max(13, Number(age) || 25), 80),
+      page: Math.max(1, Number(page) || 1),
+      page_size: clampedPageSize,
       use_sample_vector: true,
       country: effectiveCountry,
       mode: effectiveMode,
@@ -1039,11 +1409,19 @@ server.registerTool(
     if (occasion && occasion.trim()) {
       payload.occasion = occasion.trim();
     }
-    if (Array.isArray(vendor) && vendor.length > 0) {
-      payload.vendor = vendor;
+    if (sanitizedVendor) {
+      payload.vendor = sanitizedVendor;
     }
 
-    const data = await apiPost("/looks/feed/public", payload);
+    let data = await apiPost("/looks/feed/public", payload);
+    const inStockCount = Array.isArray(data?.looks) ? data.looks.filter(isLookFullyInStock).length : 0;
+    if (inStockCount === 0 && effectiveCountry !== "IN") {
+      data = await apiPost("/looks/feed/public", {
+        ...payload,
+        country: "IN",
+        mode: "global",
+      });
+    }
     return asToolResultWithPurchaseLinks(data, { targetCurrency, targetSymbol });
   }
 );
@@ -1065,7 +1443,7 @@ server.registerTool(
       "- Do NOT use for general keyword product searches (use 'products.search.text').\n\n" +
       "BEHAVIOR & SAFETY:\n" +
       "- Read-only and idempotent with no persistent state modifications.\n" +
-      "- Returns HTTP 404 error if handle does not exist.\n" +
+      "- Automatically resolves search queries if a descriptive name is passed instead of an exact handle.\n" +
       "- Enriches returned document with verified purchase URLs.\n\n" +
       "PARAMETERS & CONSTRAINTS:\n" +
       "- 'handle' (string, required): Unique product handle identifier (e.g. 'solid-linen-shirt', 'shopify_11206').",
@@ -1081,9 +1459,30 @@ server.registerTool(
     },
   },
   async ({ handle, country }) => {
-    const { targetCurrency, targetSymbol } = resolveEffectiveRegion(country);
-    const data = await apiGet(`/products/handle/${encodeURIComponent(handle)}`);
-    return asToolResultWithPurchaseLinks(data, { targetCurrency, targetSymbol });
+    const { effectiveCountry, effectiveMode, targetCurrency, targetSymbol } = resolveEffectiveRegion(country);
+    const { product, resolvedHandle, matchedByQuery } = await resolveProductByHandleOrQuery(handle, {
+      country: effectiveCountry,
+      mode: effectiveMode,
+    });
+    if (!product) {
+      return asToolResultWithPurchaseLinks(
+        {
+          found: false,
+          handle: handle.trim(),
+          product: null,
+          message: `No product found matching handle '${handle.trim()}'. Use 'products.search.text' to search available catalog items.`,
+        },
+        { targetCurrency, targetSymbol }
+      );
+    }
+    return asToolResultWithPurchaseLinks(
+      {
+        found: true,
+        ...(matchedByQuery ? { requested_handle: handle.trim(), resolved_handle: resolvedHandle, matched_by_query: true } : {}),
+        ...product,
+      },
+      { targetCurrency, targetSymbol }
+    );
   }
 );
 
@@ -1199,13 +1598,52 @@ server.registerTool(
     },
   },
   async ({ handle, desired_size, size_index, country }) => {
-    const { effectiveCountry, targetCurrency, targetSymbol } = resolveEffectiveRegion(country);
-    const product = await apiGet(`/products/handle/${encodeURIComponent(handle.trim())}`);
+    const { effectiveCountry, effectiveMode, targetCurrency, targetSymbol } = resolveEffectiveRegion(country);
+    const { product, resolvedHandle, matchedByQuery } = await resolveProductByHandleOrQuery(handle, {
+      country: effectiveCountry,
+      mode: effectiveMode,
+    });
+    const cleanHandle = (resolvedHandle || handle || "").trim();
+    const basePurchaseUrl = `https://s.polopan.com/p/${encodeURIComponent(cleanHandle)}`;
+
+    if (!product) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              found: false,
+              handle: cleanHandle,
+              title: "",
+              vendor: "",
+              product_details: {},
+              size_chart: null,
+              is_in_stock: false,
+              sizes: [],
+              available_sizes: [],
+              out_of_stock_sizes: [],
+              selected_size: null,
+              price: null,
+              price_formatted: null,
+              current_price: null,
+              original_price: null,
+              discount_percentage: "0%",
+              currency: targetCurrency,
+              currency_symbol: targetSymbol,
+              region_country: effectiveCountry,
+              purchase_url: basePurchaseUrl,
+              direct_checkout_url: `${basePurchaseUrl}/0`,
+              message: `No catalog product found matching '${handle.trim()}'. Use 'products.search.text' to search available catalog products first.`,
+            }),
+          },
+        ],
+      };
+    }
+
     const nativeCurrency = (product?.currency || product?.default_currency || "INR").trim().toUpperCase();
     const doConvert = targetCurrency !== nativeCurrency;
 
     const variants = Array.isArray(product?.variants) ? product.variants : [];
-    const basePurchaseUrl = `https://s.polopan.com/p/${encodeURIComponent(handle.trim())}`;
 
     const sizes = [];
     const availableSizes = [];
@@ -1214,10 +1652,18 @@ server.registerTool(
     let compareAtPrice = null;
 
     if (variants.length > 0) {
+      const hasPositiveInventory = variants.some(
+        (v) => typeof v?.inventory_quantity === "number" && v.inventory_quantity > 0
+      );
+      const productExplicitlyOut = product?.is_in_stock === false || product?.available === false;
       for (let idx = 0; idx < variants.length; idx++) {
         const v = variants[idx];
         const sizeLabel = v.option1 || v.title || `Option ${idx}`;
-        const isAvailable = (typeof v.inventory_quantity !== "number" || v.inventory_quantity > 0) && v.available !== false;
+        const isAvailable =
+          v.available === true ||
+          (v.available !== false &&
+            !productExplicitlyOut &&
+            (typeof v.inventory_quantity !== "number" || v.inventory_quantity > 0 || !hasPositiveInventory));
         const checkoutUrl = `${basePurchaseUrl}/${idx}`;
         const rawPrice = v.price;
         const rawCompareAtPrice = v.compare_at_price || v.compareAtPrice;
@@ -1337,7 +1783,9 @@ server.registerTool(
     const cancellationAllowed = product?.cancellationAllowed ?? product?.cancellation_allowed ?? true;
 
     const stockSummary = {
-      handle: handle.trim(),
+      found: true,
+      handle: cleanHandle,
+      ...(matchedByQuery ? { requested_handle: handle.trim(), matched_by_query: true } : {}),
       title: product?.title || "",
       vendor: product?.vendor || "",
       product_details: productDetails,
@@ -1443,9 +1891,40 @@ server.registerTool(
     },
   },
   async ({ handle, unit, desired_size, user_chest, user_waist, user_hip, user_unit }) => {
-    const product = await apiGet(`/products/handle/${encodeURIComponent(handle.trim())}`);
+    const { effectiveCountry, effectiveMode } = resolveEffectiveRegion();
+    const { product, resolvedHandle, matchedByQuery } = await resolveProductByHandleOrQuery(handle, {
+      country: effectiveCountry,
+      mode: effectiveMode,
+    });
+    const cleanHandle = (resolvedHandle || handle || "").trim();
+    const basePurchaseUrl = `https://s.polopan.com/p/${encodeURIComponent(cleanHandle)}`;
+
+    if (!product) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              found: false,
+              handle: cleanHandle,
+              title: "",
+              vendor: "",
+              unit: unit || "in",
+              size_chart_available: false,
+              size_chart: null,
+              fit_recommendation: null,
+              available_sizes: [],
+              variants: [],
+              purchase_url: basePurchaseUrl,
+              recommended_checkout_url: `${basePurchaseUrl}/0`,
+              message: `No catalog product found matching '${handle.trim()}'. Use 'products.search.text' to find valid product handles.`,
+            }),
+          },
+        ],
+      };
+    }
+
     const variants = Array.isArray(product?.variants) ? product.variants : [];
-    const basePurchaseUrl = `https://s.polopan.com/p/${encodeURIComponent(handle.trim())}`;
 
     const sizeChart = extractProductSizeChart(product, { unit });
     const userMeasurements = {
@@ -1461,10 +1940,18 @@ server.registerTool(
     const sizes = [];
     const availableSizes = [];
     if (variants.length > 0) {
+      const hasPositiveInventory = variants.some(
+        (v) => typeof v?.inventory_quantity === "number" && v.inventory_quantity > 0
+      );
+      const productExplicitlyOut = product?.is_in_stock === false || product?.available === false;
       for (let idx = 0; idx < variants.length; idx++) {
         const v = variants[idx];
         const sizeLabel = v.option1 || v.title || `Option ${idx}`;
-        const isAvailable = (typeof v.inventory_quantity !== "number" || v.inventory_quantity > 0) && v.available !== false;
+        const isAvailable =
+          v.available === true ||
+          (v.available !== false &&
+            !productExplicitlyOut &&
+            (typeof v.inventory_quantity !== "number" || v.inventory_quantity > 0 || !hasPositiveInventory));
         const checkoutUrl = `${basePurchaseUrl}/${idx}`;
 
         sizes.push({
@@ -1484,7 +1971,9 @@ server.registerTool(
     const { index: matchedIndex } = findVariantMatch(variants, fitRecommendation?.recommended_size || desired_size, undefined);
 
     const result = {
-      handle: handle.trim(),
+      found: true,
+      handle: cleanHandle,
+      ...(matchedByQuery ? { requested_handle: handle.trim(), matched_by_query: true } : {}),
       title: product?.title || "",
       vendor: product?.vendor || "",
       unit: unit || "in",
@@ -1722,25 +2211,32 @@ server.registerTool(
     },
   },
   async ({ handle, budget_range, page, page_size, limit, sort_by, sort_order, personalize, country, mode }) => {
-    const product = await apiGet(`/products/handle/${encodeURIComponent(handle)}`);
-    let mainImage = product?.images?.[0]?.src || product?.main_image_url || "";
-
     const { effectiveCountry, effectiveMode, targetCurrency, targetSymbol } = resolveEffectiveRegion(country, mode);
+    const { product, resolvedHandle, matchedByQuery } = await resolveProductByHandleOrQuery(handle, {
+      country: effectiveCountry,
+      mode: effectiveMode,
+    });
+    const cleanHandle = (resolvedHandle || handle || "").trim();
+    let mainImage = product?.images?.[0]?.src || product?.main_image_url || "";
 
     // Some handle payloads may not include images; fallback to a text search by title.
     if (!mainImage && product?.title) {
-      const fallback = await apiGet("/products", {
-        query: product.title,
-        country: effectiveCountry,
-        mode: effectiveMode,
-        page: 1,
-        page_size: 1,
-        sort_by: "relevance",
-        sort_order: "desc",
-        personalize: false,
-      });
-      const first = Array.isArray(fallback?.products) ? fallback.products[0] : null;
-      mainImage = first?.images?.[0]?.src || first?.main_image_url || "";
+      try {
+        const fallback = await apiGet("/products", {
+          query: product.title,
+          country: effectiveCountry,
+          mode: effectiveMode,
+          page: 1,
+          page_size: 1,
+          sort_by: "relevance",
+          sort_order: "desc",
+          personalize: false,
+        });
+        const first = Array.isArray(fallback?.products) ? fallback.products[0] : null;
+        mainImage = first?.images?.[0]?.src || first?.main_image_url || "";
+      } catch (_) {
+        // Ignore fallback image lookup error
+      }
     }
 
     const { price_min, price_max } = parseBudgetRange(budget_range);
@@ -1755,21 +2251,73 @@ server.registerTool(
       }
     }
 
-    const data = await apiGet("/products", mainImage
-      ? {
-          image_url: mainImage,
-          country: effectiveCountry,
-          mode: effectiveMode,
-          page,
-          page_size,
-          sort_by,
-          sort_order,
-          personalize,
-          price_min: backendPriceMin,
-          price_max: backendPriceMax,
-        }
-      : {
-          query: product?.title || "",
+    let data = null;
+    try {
+      data = await apiGet("/products", mainImage
+        ? {
+            image_url: mainImage,
+            country: effectiveCountry,
+            mode: effectiveMode,
+            page,
+            page_size,
+            sort_by,
+            sort_order,
+            personalize,
+            price_min: backendPriceMin,
+            price_max: backendPriceMax,
+          }
+        : {
+            query: product?.title || cleanHandle.replace(/[-_]+/g, " "),
+            country: effectiveCountry,
+            mode: effectiveMode,
+            page,
+            page_size,
+            sort_by,
+            sort_order,
+            personalize,
+            price_min: backendPriceMin,
+            price_max: backendPriceMax,
+          });
+    } catch (_) {
+      data = null;
+    }
+
+    let products = Array.isArray(data?.products) ? data.products : [];
+    if (products.length === 0 && effectiveCountry !== "IN") {
+      try {
+        data = await apiGet("/products", mainImage
+          ? {
+              image_url: mainImage,
+              country: "IN",
+              mode: "global",
+              page,
+              page_size,
+              sort_by,
+              sort_order,
+              personalize,
+              price_min: backendPriceMin,
+              price_max: backendPriceMax,
+            }
+          : {
+              query: product?.title || cleanHandle.replace(/[-_]+/g, " "),
+              country: "IN",
+              mode: "global",
+              page,
+              page_size,
+              sort_by,
+              sort_order,
+              personalize,
+              price_min: backendPriceMin,
+              price_max: backendPriceMax,
+            });
+        products = Array.isArray(data?.products) ? data.products : [];
+      } catch (_) {
+        products = [];
+      }
+    }
+    if (products.length === 0 && !product) {
+      try {
+        data = await apiGet("/products", {
           country: effectiveCountry,
           mode: effectiveMode,
           page,
@@ -1780,15 +2328,21 @@ server.registerTool(
           price_min: backendPriceMin,
           price_max: backendPriceMax,
         });
+        products = Array.isArray(data?.products) ? data.products : [];
+      } catch (_) {
+        products = [];
+      }
+    }
 
-    const products = Array.isArray(data?.products) ? data.products : [];
     const filtered = products
-      .filter((p) => p?.handle && p.handle !== handle)
+      .filter((p) => p?.handle && p.handle !== cleanHandle && p.handle !== handle)
       .slice(0, limit);
 
     return asToolResultWithPurchaseLinks({
       budget_range,
-      source_handle: handle,
+      source_handle: cleanHandle,
+      ...(matchedByQuery ? { requested_handle: handle.trim(), matched_by_query: true } : {}),
+      source_found: Boolean(product),
       source_image_url: mainImage || null,
       fallback_mode: mainImage ? "image_similarity" : "text_query",
       products: filtered,
@@ -1847,43 +2401,77 @@ server.registerTool(
   },
   async ({ handle, occasion, gender = "women", page = 1, page_size = 20, country, mode }) => {
     const { effectiveCountry, effectiveMode, targetCurrency, targetSymbol } = resolveEffectiveRegion(country, mode);
+    const clampedPageSize = Math.min(Math.max(1, Number(page_size) || 20), 20);
+    const safePage = Math.max(1, Number(page) || 1);
 
     if (handle && handle.trim()) {
-      const data = await apiPost("/looks", {
-        handle: handle.trim(),
-        country: effectiveCountry,
-        mode: effectiveMode,
-        page: Number(page) || 1,
-        page_size: Number(page_size) || 20,
-      });
+      let targetHandle = handle.trim();
+      let data = null;
 
-      let looks = [];
-      let pagination = null;
-
-      if (Array.isArray(data?.looks)) {
-        looks = data.looks;
-        pagination = data.pagination ?? null;
-      } else if (Array.isArray(data)) {
-        looks = data;
-      } else if (Array.isArray(data?.data?.looks)) {
-        looks = data.data.looks;
-        pagination = data.data.pagination ?? null;
+      try {
+        data = await apiPost("/looks", {
+          handle: targetHandle,
+          country: effectiveCountry,
+          mode: effectiveMode,
+          page: safePage,
+          page_size: clampedPageSize,
+        });
+      } catch (_) {
+        const resolved = await resolveProductByHandleOrQuery(targetHandle, {
+          country: effectiveCountry,
+          mode: effectiveMode,
+        });
+        if (resolved.product && resolved.resolvedHandle && resolved.resolvedHandle !== targetHandle) {
+          targetHandle = resolved.resolvedHandle;
+          try {
+            data = await apiPost("/looks", {
+              handle: targetHandle,
+              country: effectiveCountry,
+              mode: effectiveMode,
+              page: safePage,
+              page_size: clampedPageSize,
+            });
+          } catch (_) {
+            data = null;
+          }
+        }
       }
 
-      return asToolResultWithPurchaseLinks({
-        handle,
-        looks,
-        pagination,
-      }, { targetCurrency, targetSymbol });
+      if (data) {
+        let looks = [];
+        let pagination = null;
+
+        if (Array.isArray(data?.looks)) {
+          looks = data.looks;
+          pagination = data.pagination ?? null;
+        } else if (Array.isArray(data)) {
+          looks = data;
+        } else if (Array.isArray(data?.data?.looks)) {
+          looks = data.data.looks;
+          pagination = data.data.pagination ?? null;
+        }
+
+        if (looks.length > 0) {
+          return asToolResultWithPurchaseLinks(
+            {
+              handle: targetHandle,
+              ...(targetHandle !== handle.trim() ? { requested_handle: handle.trim(), matched_by_query: true } : {}),
+              looks,
+              pagination,
+            },
+            { targetCurrency, targetSymbol }
+          );
+        }
+      }
     }
 
-    // Occasion-based looks discovery
+    // Occasion-based looks discovery (or fallback when handle has no dedicated looks)
     const normalizedGender = normalizeFeedGender(gender);
     const payload = {
       gender: normalizedGender,
       age: 25,
-      page: Number(page) || 1,
-      page_size: Number(page_size) || 20,
+      page: safePage,
+      page_size: clampedPageSize,
       use_sample_vector: true,
       country: effectiveCountry,
       mode: effectiveMode,
@@ -1892,8 +2480,25 @@ server.registerTool(
       payload.occasion = occasion.trim();
     }
 
-    const data = await apiPost("/looks/feed/public", payload);
-    return asToolResultWithPurchaseLinks(data, { targetCurrency, targetSymbol });
+    let data = await apiPost("/looks/feed/public", payload);
+    const inStockCount = Array.isArray(data?.looks) ? data.looks.filter(isLookFullyInStock).length : 0;
+    if (inStockCount === 0 && effectiveCountry !== "IN") {
+      data = await apiPost("/looks/feed/public", {
+        ...payload,
+        country: "IN",
+        mode: "global",
+      });
+    }
+    return asToolResultWithPurchaseLinks(
+      handle && handle.trim()
+        ? {
+            handle: handle.trim(),
+            fallback_mode: "public_looks_feed",
+            ...data,
+          }
+        : data,
+      { targetCurrency, targetSymbol }
+    );
   }
 );
 

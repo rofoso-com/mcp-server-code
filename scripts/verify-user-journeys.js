@@ -209,7 +209,7 @@ async function runSelfHostedUserJourneys() {
     handle: testHandle,
     budget_range: "0-1500",
   });
-  const altList = altRes.alternatives || altRes.items || [];
+  const altList = altRes.products || altRes.alternatives || altRes.items || [];
   console.log(`✓ 6.1 Found ${altList.length} budget alternatives for '${testHandle}'`);
   if (altList.length > 0) {
     console.log(`    Top Alternative: "${altList[0].title}" (${altList[0].url || altList[0].purchase_url})`);
@@ -218,7 +218,7 @@ async function runSelfHostedUserJourneys() {
   console.log("\n--- [JOURNEY 7: Computer Vision Influencer Look Deconstruction] ---");
   console.log("Persona: Shopper shares influencer outfit photo to find matching pieces.");
   
-  const testImageUrl = "https://storage.googleapis.com/pp-products/products/images/10000007815924547684/top.jpg";
+  const testImageUrl = "https://storage.googleapis.com/pp-products/products/images/10000008328825307297/top.webp";
   const visionRes = await runTool(client, "vision.outfit.detect_pieces", { image_url: testImageUrl });
   const pieces = visionRes.pieces || visionRes.detections || [];
   console.log(`✓ 7.1 Deconstructed outfit into ${pieces.length} distinct garment pieces:`);
@@ -311,12 +311,13 @@ async function runCloudHostedUserJourneys() {
     handle: firstItem.handle,
     budget_range: "0-1500",
   });
-  console.log(`✓ C5.1 Alternatives count: ${altRes.alternatives ? altRes.alternatives.length : (altRes.items ? altRes.items.length : 0)}`);
+  const cloudAltList = altRes.products || altRes.alternatives || altRes.items || [];
+  console.log(`✓ C5.1 Alternatives count: ${cloudAltList.length}`);
 
   console.log("\n--- [JOURNEY C6: Influencer Photo Deconstruction via Cloud Vision] ---");
   console.log("Persona: Cloud shopper uploads influencer image URL for outfit segmentation.");
   
-  const testImageUrl = "https://storage.googleapis.com/pp-products/products/images/10000007815924547684/top.jpg";
+  const testImageUrl = "https://storage.googleapis.com/pp-products/products/images/10000008328825307297/top.webp";
   const visionRes = await runTool(client, "vision.outfit.detect_pieces", { image_url: testImageUrl });
   const pieces = visionRes.pieces || visionRes.detections || [];
   console.log(`✓ C6.1 Cloud Vision detected ${pieces.length} bounding boxes.`);

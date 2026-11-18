@@ -98,13 +98,16 @@ export function isLookFullyInStock(look) {
 
   if (Array.isArray(look.outfit_components) && look.outfit_components.length > 0) {
     for (const comp of look.outfit_components) {
-      if (Array.isArray(comp.products) && comp.products.length > 0) {
-        for (const p of comp.products) {
-          if (p && typeof p === "object") {
-            if (p.is_in_stock === false || (Array.isArray(p.available_sizes) && p.available_sizes.length === 0)) {
-              return false;
-            }
-          }
+      if (Array.isArray(comp.products)) {
+        comp.products = comp.products.filter(
+          (p) =>
+            p &&
+            typeof p === "object" &&
+            p.is_in_stock !== false &&
+            (!Array.isArray(p.available_sizes) || p.available_sizes.length > 0)
+        );
+        if (comp.products.length === 0) {
+          return false;
         }
       }
     }
@@ -138,8 +141,16 @@ function sanitizeProductObject(product, linkByHandle, forexOptions = {}) {
   const doConvert = targetCurrency !== nativeCurrency;
 
   if (Array.isArray(next.variants) && next.variants.length > 0) {
+    const hasPositiveInventory = next.variants.some(
+      (v) => typeof v?.inventory_quantity === "number" && v.inventory_quantity > 0
+    );
+    const productExplicitlyOut = product.is_in_stock === false || product.available === false;
     const enrichedVariants = next.variants.map((v, idx) => {
-      const isAvailable = (typeof v.inventory_quantity !== "number" || v.inventory_quantity > 0) && v.available !== false;
+      const isAvailable =
+        v.available === true ||
+        (v.available !== false &&
+          !productExplicitlyOut &&
+          (typeof v.inventory_quantity !== "number" || v.inventory_quantity > 0 || !hasPositiveInventory));
       const checkoutUrl = `${basePurchaseUrl}/${idx}`;
       const rawPrice = v.price;
       const rawCompareAtPrice = v.compare_at_price || v.compareAtPrice;
