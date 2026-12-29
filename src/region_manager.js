@@ -249,7 +249,7 @@ export const CURRENCY_PRIMARY_COUNTRIES = {
 
 /**
  * Baseline fallback FOREX exchange rates (base currency USD).
- * Mirrored from newapp and live apiv2 platform_settings key 'forex'.
+ * Mirrored from live apiv2 platform_settings key 'forex'.
  */
 export const DEFAULT_FOREX_RATES = {
   base_currency: "USD",
@@ -506,7 +506,7 @@ export function getDefaultAddress(countryCode = null) {
 
 /**
  * Save or update a delivery address in ~/.polopan/region.json.
- * Validates fields matching newapp (Address model & add_address_sheet).
+ * Validates fields for checkout address schema.
  */
 export function saveAddress(addressData, setAsDefault = true) {
   if (!addressData || typeof addressData !== "object") {
@@ -671,7 +671,7 @@ export function setDefaultAddress(addressId) {
 
 /**
  * Appends address, buyer identity, and discount parameters to prefill checkout.
- * Exact equivalent of ShopifyCheckoutService.instance.buildPrefilledCheckoutUrl in newapp.
+ * Exact equivalent of ShopifyCheckoutService.instance.buildPrefilledCheckoutUrl for Shopify stores.
  */
 export function buildPrefilledCheckoutUrl(rawCheckoutUrl, address = null, options = {}) {
   const trimmed = (rawCheckoutUrl || "").trim();
@@ -934,7 +934,7 @@ export function getSymbolForCurrency(currencyCode) {
 
 /**
  * Calculate exchange rate from one currency to another using base USD rates.
- * Mirrored from newapp ForexRatesModel.getExchangeRate.
+ * ForexRatesModel.getExchangeRate.
  */
 export function getExchangeRate(fromCurrency, toCurrency) {
   const from = (fromCurrency || "INR").trim().toUpperCase();
@@ -953,7 +953,7 @@ export function getExchangeRate(fromCurrency, toCurrency) {
 
 /**
  * Convert numeric price amount from one currency to another.
- * Mirrored from newapp ForexRatesModel.convert.
+ * ForexRatesModel.convert.
  */
 export function convertCurrency(amount, fromCurrency = "INR", toCurrency = "USD") {
   if (amount === null || amount === undefined || isNaN(amount)) return null;
@@ -967,7 +967,7 @@ export function convertCurrency(amount, fromCurrency = "INR", toCurrency = "USD"
 
 /**
  * Format a numeric price with symbol, commas, and proper spacing.
- * Mirrored from newapp CurrencyFormatter.formatConverted.
+ * CurrencyFormatter.formatConverted.
  */
 export function formatPrice(amount, currencyCode = "USD", explicitSymbol = null) {
   if (amount === null || amount === undefined || isNaN(amount)) return "";

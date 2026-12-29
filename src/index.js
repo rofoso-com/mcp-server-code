@@ -669,7 +669,7 @@ server.registerTool(
     title: "Save or Update Delivery Address",
     description:
       "Save a customer delivery shipping address mapped to the active region in ~/.polopan/region.json.\n\n" +
-      "Matches Flutter app (newapp) address schema: firstName, lastName, address1, address2, city, province, zip, country, phone, email, type.",
+      "Standard checkout address schema: firstName, lastName, address1, address2, city, province, zip, country, phone, email, type.",
     inputSchema: {
       firstName: z.string().min(1, "firstName is required").describe("Recipient first name"),
       lastName: z.string().optional().describe("Recipient last name"),

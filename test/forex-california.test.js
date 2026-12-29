@@ -36,7 +36,7 @@ async function runForexCaliforniaTests() {
   assert(forex && forex.rates && typeof forex.rates.INR === "number", "Must sync INR forex rate");
   console.log(`✓ Live INR rate per USD: ${forex.rates.INR}`);
 
-  // 3. Verify price conversion logic mirrors Flutter CurrencyFormatter
+  // 3. Verify price conversion logic mirrors CurrencyFormatter
   console.log("\n[TEST 3] Testing price conversion and formatting...");
   // Example shirt price INR 1,889
   const shirtConverted = convertAndFormatPrice(1889, "INR", "USD", "$");

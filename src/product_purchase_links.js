@@ -539,7 +539,7 @@ export function extractProductSizeChart(product, options = {}) {
   // Identify primary size key
   const sizeKey = columns.find((c) => /size/i.test(c)) || columns[0] || "Size";
 
-  // Hide any dimension (column) that has no meaningful value across all measurements (matching mobile app)
+  // Hide any dimension (column) that has no meaningful value across all measurements 
   const validColumns = columns.filter((col) => {
     if (col === sizeKey || col === "Brand Size") return true;
     return measurements.some((m) => hasMeaningfulValue(m[col]));
@@ -573,7 +573,7 @@ export function extractProductSizeChart(product, options = {}) {
     return convertedRow;
   });
 
-  // Dynamic Transpose Logic (matching mobile app: shouldTranspose = validColumns.length <= measurements.length)
+  // Dynamic Transpose Logic (shouldTranspose = validColumns.length <= measurements.length)
   const shouldTranspose = validColumns.length <= finalMeasurementsList.length;
   const metricColumns = validColumns.filter((c) => c !== sizeKey && c !== "Brand Size");
 
@@ -726,7 +726,7 @@ export function recommendBestSize(sizeChart, userMeasurements = {}) {
   };
 }
 
-/** Extract tabular product details matching mobile app tabular attribute specifications. */
+/** Extract tabular product details for structured garment specifications. */
 export function extractProductDetailsTable(product) {
   const details = {};
 
